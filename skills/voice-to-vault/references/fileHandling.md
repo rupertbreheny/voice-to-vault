@@ -12,10 +12,11 @@ The default intake directory is configured via `AUDIO_INGESTION_DIR` in `config.
   2. The user dropping files in directly from any other source — another phone, a field recorder, a meeting export, a messaging app voice note. There is no Voice Memos or macOS dependency on this route.
   Never assume a file came from Voice Memos. Filenames from other sources will not follow Apple's convention — see date derivation below.
 - **QuickTime Audio (.qta) conversion:** Voice Memos writes `.qta` for some recording formats (commonly stereo / spatial capture). If any are encountered:
-  1. Convert to `.m4a`: `afconvert -f m4af -d aac "$file" "${file%.*}.m4a"`
-  2. **Verify** the generated `.m4a` exists and is non-empty.
-  3. **Only then** delete the `.qta`, so a single recording is never queued twice.
-  4. If conversion fails, or produces a missing or zero-byte file, **keep the `.qta`**, move it to `errors/`, and report it. Never delete an unconverted source.
+  1. If `${file%.*}.m4a` already exists (here or in `processed/`), do not convert or delete. Report both files.
+  2. Convert: `afconvert -f m4af -d aac "$file" "${file%.*}.m4a"`
+  3. **Verify** that `afconvert` exited successfully, the `.m4a` is non-empty, and `afinfo` reports a duration within one second of the `.qta`.
+  4. **Only then** delete the `.qta`, so a single recording is never queued twice.
+  5. If any check fails, **keep the `.qta`**, move it (and any partial `.m4a`) to `errors/`, and report it. Never delete an unconverted source.
 
   **Why this deletion is deliberate.** The verified `.m4a` is a complete replacement for the same recording, so keeping both would double-queue it. This is the one and only deletion in the pipeline, it is conditional on a verified conversion, and it applies solely to an intermediate file this pipeline itself created a replacement for. It does not contradict the never-delete rule in section 5, which governs recorded audio.
 
@@ -77,6 +78,7 @@ Transcribe the recording either way. A bad filename is never a reason to lose th
 ## 5. Moving Processed Audio (Safe Backup Outside Vault)
 Once a note has been successfully written and verified on disk:
 - Move the source audio file to `AUDIO_PROCESSED_DIR` (e.g. `transcription/processed/`).
+- **Never overwrite.** If that name is taken, add ` - 2`, ` - 3` before the extension. Use `mv -n`, then check the source is gone. Apply the same rule to `errors/`.
 - **Never delete source audio automatically.** The single exception is an intermediate `.qta` whose conversion to `.m4a` has been verified (section 1) — that is a duplicate this pipeline created a replacement for, not a recording being lost.
 - **Why audio is stored outside the vault**:
   Audio files are large binaries. Storing hundreds of voice memos inside an Obsidian vault quickly consumes Obsidian Sync storage limits (or cloud drive bandwidth) and bloats mobile sync times. Moving them to an external local directory preserves high-fidelity audio while keeping the vault nimble.

@@ -10,24 +10,33 @@ To allow automated tools and background agents to sync your recordings seamlessl
 
 ---
 
-### Step 1: Create an Automator Application
+### Step 1: Install a locked copy of the script
 
-1. Open **Automator.app** on your Mac (press `Cmd + Space`, type `Automator`, and press Enter).
-2. Choose **New Document** → select **Application** → click **Choose**.
-3. In the search bar on the top-left, search for **Run Shell Script**.
-4. Drag **Run Shell Script** into the right-hand workflow canvas.
-5. In the script box, configure:
-   - **Shell**: `/bin/bash`
-   - **Pass input**: `to stdin`
-   - Replace any default placeholder text with:
-     ```bash
-     /bin/bash "$HOME/path/to/voice-to-vault/scripts/sync-voice-memos.sh"
-     ```
-     *(Substitute the real absolute path to your cloned repository)*.
-6. Save the application:
-   - Press `Cmd + S`.
-   - Name: `sync-voice-memos.app`.
-   - Location: Put it in a convenient folder, e.g. `~/Applications/` or `~/Documents/code/`.
+Never point a Full Disk Access app at the script in your cloned repository. Anything running as you (including an AI agent, or a `git pull`) could change that file and inherit the access.
+
+Read `scripts/sync-voice-memos.sh`, then run this yourself, in your own terminal:
+```bash
+./scripts/install.sh
+```
+It asks for your password and puts root-owned copies of the script and your settings in `/Library/Application Support/voice-to-vault/`. Run it again whenever you change either one.
+
+### Step 1b: Create the Automator Application
+
+1. Open **Automator.app**, choose **New Document** → **Application**.
+2. Drag **Run Shell Script** into the workflow.
+3. Set **Shell** to `/bin/sh` and paste exactly:
+   ```bash
+   exec /usr/bin/env -i HOME="$(eval echo "~$(/usr/bin/id -un)")" /bin/bash -p "/Library/Application Support/voice-to-vault/sync-voice-memos.sh"
+   ```
+   `env -i` and `bash -p` stop a caller's environment variables from redirecting or injecting code into the script, and your home folder is looked up from the system rather than taken from `$HOME`.
+4. Save as `sync-voice-memos.app` in `/Applications`.
+5. Lock the app itself, so its command cannot be rewritten:
+   ```bash
+   sudo chown -R root:wheel /Applications/sync-voice-memos.app
+   sudo chmod -R go-w /Applications/sync-voice-memos.app
+   ```
+
+**Upgrading from the earlier guide:** remove your old app from Full Disk Access and delete it before doing this.
 
 ---
 
@@ -53,7 +62,7 @@ The `-W` flag tells the terminal to wait until the sync completes before returni
 
 > ⚠️ **This is a much larger grant than it sounds — read before choosing it.**
 > Full Disk Access on a terminal applies to *everything that terminal ever runs*: every script, every package-manager install hook, and every AI agent you drive from that shell. It is not scoped to Voice Memos. It also covers Mail, Messages, Safari history, Photos, and every other app container on the machine.
-> The Automator wrapper in Steps 1–3 exists precisely to avoid this. It grants the same Voice Memos access to one three-line script and nothing else. **Prefer the wrapper.**
+> The Automator wrapper in Steps 1–3 exists precisely to avoid this. It limits the access to one locked script that copies audio files only. **Prefer the wrapper.**
 
 If you accept that trade-off and run scripts strictly by hand:
 1. Go to **System Settings** → **Privacy & Security** → **Full Disk Access**.
