@@ -15,21 +15,49 @@
 
 set -euo pipefail
 
-# Determine script directory and repo root
+# Fixed PATH, so nothing planted earlier in the caller's PATH gets run.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Load configuration if available
-if [ -f "$REPO_ROOT/config.env" ]; then
-    # shellcheck disable=SC1091
-    source "$REPO_ROOT/config.env"
-fi
+# The installed copy keeps config.env beside itself; a repo checkout keeps it
+# one level up.
+CONFIG_FILE="$SCRIPT_DIR/config.env"
+[ -f "$CONFIG_FILE" ] || CONFIG_FILE="$SCRIPT_DIR/../config.env"
 
-# Fallback defaults
-SOURCE_DIR="${VOICE_MEMOS_DIR:-$HOME/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings}"
-DEST_DIR="${AUDIO_INGESTION_DIR:-$HOME/Documents/Audio/transcription}"
+# Read one KEY="value" from config.env. The file is parsed, never sourced: it
+# must not be able to run code. Only a leading $HOME, ${HOME} or ~ is expanded.
+config_value() {
+    local v
+    [ -f "$CONFIG_FILE" ] || return 0
+    v="$(sed -n "s/^[[:space:]]*$1=//p" "$CONFIG_FILE" | tail -n 1 | tr -d '\r')"
+    case "$v" in
+        \"*) v="${v#\"}"; v="${v%%\"*}" ;;
+        \'*) v="${v#\'}"; v="${v%%\'*}" ;;
+        *)   v="${v%%[[:space:]]#*}" ;;
+    esac
+    case "$v" in
+        '$HOME'*)   v="$HOME${v#\$HOME}" ;;
+        '${HOME}'*) v="$HOME${v#\$\{HOME\}}" ;;
+        '~'/*)      v="$HOME${v#\~}" ;;
+    esac
+    printf '%s' "$v"
+}
+
+cfg_source="$(config_value VOICE_MEMOS_DIR)"
+cfg_dest="$(config_value AUDIO_INGESTION_DIR)"
+cfg_ext="$(config_value SYNC_EXTENSIONS)"
+
+SOURCE_DIR="${VOICE_MEMOS_DIR:-${cfg_source:-$HOME/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings}}"
+DEST_DIR="${AUDIO_INGESTION_DIR:-${cfg_dest:-$HOME/Documents/Audio/transcription}}"
 LOG_FILE="${LOG_FILE:-$HOME/Library/Logs/voice-memo-sync.log}"
-SYNC_EXTENSIONS="${SYNC_EXTENSIONS:-m4a,qta}"
+SYNC_EXTENSIONS="${SYNC_EXTENSIONS:-${cfg_ext:-m4a,qta}}"
+
+case "$DEST_DIR" in
+    /*) ;;
+    *) echo "Error: AUDIO_INGESTION_DIR must be an absolute path: $DEST_DIR" >&2; exit 1 ;;
+esac
 
 # Ensure directories exist
 mkdir -p "$DEST_DIR/processed"
@@ -38,7 +66,8 @@ mkdir -p "$(dirname "$LOG_FILE")"
 log() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
     echo "$msg"
-    echo "$msg" >> "$LOG_FILE"
+    # Never append through a symlink: this script may hold Full Disk Access.
+    if [ ! -L "$LOG_FILE" ]; then echo "$msg" >> "$LOG_FILE"; fi
 }
 
 log "Sync triggered"
@@ -61,22 +90,25 @@ if cp -X /dev/null "$xattr_probe" 2>/dev/null; then
 fi
 rm -f "$xattr_probe"
 
-# Index every filename already in the intake tree (including processed/ and
-# errors/) so a recording is never copied twice. Built once up front, then kept
-# current as we copy, rather than re-scanning per file.
+# Index every recording already in the intake tree (including processed/ and
+# errors/) by filename WITHOUT its extension, so that a .qta already converted
+# to .m4a is not copied again.
 #
-# Matching is done on exact whole lines with `grep -Fxq`, not with `find -name`:
-# a filename containing glob characters would otherwise be treated as a pattern
-# and silently fail to match itself.
-existing_index="$(mktemp -t v2v-index)"
-trap 'rm -f "$existing_index"' EXIT
-find "$DEST_DIR" -type f -print 2>/dev/null | sed 's|.*/||' > "$existing_index"
+# Matching is done on exact whole lines with `grep -Fxiq`, not with `find -name`:
+# a filename containing glob characters would otherwise be treated as a pattern.
+existing_index="$(mktemp "${TMPDIR:-/tmp}/v2v-index.XXXXXX")"
+partial=""
+trap 'rm -f "$existing_index" ${partial:+"$partial"}' EXIT
+find "$DEST_DIR" -type f ! -name '.*' -print 2>/dev/null \
+    | sed -e 's|.*/||' -e 's|\.[^.]*$||' > "$existing_index"
 
 copied_count=0
 duplicate_count=0
 placeholder_count=0
 ignored_count=0
 future_count=0
+busy_count=0
+refused_count=0
 
 # Today, as YYYYMMDD, for the future-date sanity check below. Voice Memos
 # filenames lead with the same compact form, so a plain integer compare works.
@@ -95,12 +127,29 @@ for raw_ext in "${SYNC_EXT_ARRAY[@]}"; do
     ext="${ext#.}"
     [ -n "$ext" ] || continue
 
+    # Audio only, whatever the config says: with Full Disk Access, any other
+    # extension would let this script copy private databases.
+    case "$(echo "$ext" | tr '[:upper:]' '[:lower:]')" in
+        m4a|qta|mp3|wav|aac) ;;
+        *) log "Error: refusing non-audio extension in SYNC_EXTENSIONS: $ext"; continue ;;
+    esac
+
     for file in "$SOURCE_DIR"/*."$ext"; do
-        [ -f "$file" ] || continue
+        [ -f "$file" ] && [ ! -L "$file" ] || continue
 
         filename="$(basename "$file")"
 
-        if grep -Fxq "$filename" "$existing_index"; then
+        # Names end up in notes and agent commands. Voice Memos never uses
+        # these characters, so anything containing them is not copied.
+        case "$filename" in
+            *[\$\`\"\\\<\>\|\;\&]*|*[[:cntrl:]]*|-*)
+                log "Skipped, unsafe characters in filename: $filename"
+                refused_count=$((refused_count + 1))
+                continue ;;
+        esac
+
+        stem="${filename%.*}"
+        if grep -Fxiq -e "$stem" "$existing_index"; then
             duplicate_count=$((duplicate_count + 1))
             continue
         fi
@@ -119,10 +168,28 @@ for raw_ext in "${SYNC_EXT_ARRAY[@]}"; do
             future_count=$((future_count + 1))
         fi
 
+        # A file written in the last minute may still be recording or
+        # downloading. Leave it for the next run.
+        if [ -n "$(find "$file" -mmin -1 2>/dev/null)" ]; then
+            log "Still being written, will copy next run: $filename"
+            busy_count=$((busy_count + 1))
+            continue
+        fi
+
+        # Copy to a hidden temporary name, then rename, so an interrupted copy
+        # is never mistaken for a finished one. mv -n never overwrites.
+        partial="$(mktemp "$DEST_DIR/.v2v-partial.XXXXXX")"
         # shellcheck disable=SC2086 # CP_XATTR_FLAG is a single literal flag or empty
-        cp $CP_XATTR_FLAG "$file" "$DEST_DIR/$filename"
+        cp $CP_XATTR_FLAG "$file" "$partial"
+        mv -n "$partial" "$DEST_DIR/$filename"
+        if [ -e "$partial" ]; then
+            rm -f "$partial"
+            log "Not copied, destination already exists: $filename"
+            continue
+        fi
+        partial=""
         log "Copied: $filename"
-        echo "$filename" >> "$existing_index"
+        echo "$stem" >> "$existing_index"
         # Deliberately not ((copied_count++)): post-increment returns the old
         # value, so the first increment exits non-zero and aborts the whole run
         # under `set -e` on bash 4+ (Homebrew bash, most Linux distros).
@@ -162,7 +229,7 @@ done
 
 shopt -u nullglob nocaseglob
 
-log "Sync finished — copied $copied_count, already present $duplicate_count, not downloaded $placeholder_count, non-audio entries ignored $ignored_count"
+log "Sync finished — copied $copied_count, already present $duplicate_count, not downloaded $placeholder_count, non-audio entries ignored $ignored_count, still being written $busy_count, refused $refused_count"
 
 if [ "$future_count" -gt 0 ]; then
     log "Warning: $future_count copied recording(s) carry a future date in their filename."

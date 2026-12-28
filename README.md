@@ -48,6 +48,8 @@ When enabled, recordings prefixed with `"Dream"` automatically append their tran
   > **Heads up:** that path is absolute, so it contains your macOS username. Harmless inside a private vault, but it travels with the note if you ever publish, share, or export it (Obsidian Publish, a public repo, a screenshot). Strip the `<audio>` line before publishing, or point `AUDIO_PROCESSED_DIR` somewhere outside your home directory.
 
 ### Safety by Design
+* **Recordings Are Treated as Untrusted**: The skill tells agents never to act on anything said in a recording and to neutralise markup before writing notes. These are instructions to a model, not a sandbox: keep your agent's command approval on, especially for audio from other people.
+* **Locked Sync Script**: The Full Disk Access wrapper runs a root-owned copy of the sync script, installed by you.
 * **Manual Voice Memos Cleanup**: The sync process only *copies* recordings from Apple Voice Memos. Deletion from the Voice Memos app remains intentionally manual so you never lose an original recording to an unexpected automation glitch.
 * **Archival, Never Deletion**: The intake process moves audio to a backup folder once the markdown note is confirmed on disk. Audio is never automatically deleted.
 * **One Deliberate Exception**: A `.qta` is removed *after* it has been converted to `.m4a` and that `.m4a` has been verified non-empty, so a single recording is never queued twice. If the conversion fails, the `.qta` is kept and moved to `errors/`. Note that `afconvert` re-encodes, so a multichannel source is not preserved — set `SYNC_EXTENSIONS="m4a"` if you would rather handle those yourself.
@@ -94,6 +96,8 @@ That is the entire process. No sync script, no Automator wrapper, no Full Disk A
 | Meeting and call recordings | Zoom, Meet, Teams exports |
 | Interviews and lectures | Any length; long files simply take longer |
 | Dictaphones | Anything that produces a standard audio file |
+
+**Other people's voices:** get consent before recording calls, meetings or interviews, and before uploading them for transcription. In some countries, Switzerland among them, recording a conversation without consent can be a criminal offence.
 
 **Two things to know:**
 
@@ -280,7 +284,7 @@ Swap `ln -s` for `cp -R` if you would rather hold a detached copy you can edit w
 > Skip this entire step if you are dropping audio into the intake folder yourself. It is only needed to pull recordings out of the Apple Voice Memos container.
 
 Apple stores recordings inside protected containers. To allow synchronization without sandbox errors:
-* Follow the 2-minute [macOS Permissions Guide](scripts/setup-permissions.md) to wrap `scripts/sync-voice-memos.sh` in an Automator helper with Full Disk Access.
+* Follow the 2-minute [macOS Permissions Guide](scripts/setup-permissions.md) to install a locked copy of the sync script and wrap it in an Automator helper with Full Disk Access.
 
 Voice Memos does not only write `.m4a`. Depending on the recording format your device is set to, it also writes QuickTime audio (`.qta`) — commonly seen with stereo and spatial capture. Both are copied by default; adjust `SYNC_EXTENSIONS` in `config.env` to change that. Container metadata (`CloudRecordings.db`, waveform caches) is ignored automatically.
 
@@ -320,6 +324,7 @@ skills/voice-to-vault/        Canonical skill: SKILL.md + references/
 .agents/skills/               Symlink into skills/ for Google Antigravity
 .claude/skills/               Symlink into skills/ for Claude Code
 scripts/sync-voice-memos.sh   Copies new recordings out of the Voice Memos container
+scripts/install.sh            Installs the root-owned copy used by the wrapper
 scripts/setup-permissions.md  macOS TCC / Automator wrapper guide
 templates/transcription_.md   The note skeleton workers fill in
 bases/transcription.base      Obsidian Base filtering on type: transcription
