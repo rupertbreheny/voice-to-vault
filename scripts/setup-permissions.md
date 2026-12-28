@@ -14,11 +14,11 @@ To allow automated tools and background agents to sync your recordings seamlessl
 
 Never point a Full Disk Access app at the script in your cloned repository. Anything running as you (including an AI agent, or a `git pull`) could change that file and inherit the access.
 
-Read `scripts/sync-voice-memos.sh`, then run this yourself, in your own terminal:
+Run this yourself, in your own terminal, from a **fresh clone** that no agent has worked in (`install.sh` itself is only as trustworthy as the folder it sits in):
 ```bash
 ./scripts/install.sh
 ```
-It asks for your password and puts root-owned copies of the script and your settings in `/Library/Application Support/voice-to-vault/`. Run it again whenever you change either one.
+It asks for your password, shows you the exact script and settings to be installed, and puts root-owned copies of the script and your settings in `/Library/Application Support/voice-to-vault/`. Run it again whenever you change either one.
 
 ### Step 1b: Create the Automator Application
 

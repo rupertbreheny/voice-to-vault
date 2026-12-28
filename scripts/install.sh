@@ -14,13 +14,23 @@ TARGET="/Library/Application Support/voice-to-vault"
 CONFIG="$REPO_ROOT/config.env"
 [ -f "$CONFIG" ] || CONFIG="$REPO_ROOT/config.example.env"
 
-echo "These settings will be locked into the installed copy:"
-grep -E '^[[:space:]]*(VOICE_MEMOS_DIR|AUDIO_INGESTION_DIR|SYNC_EXTENSIONS)=' "$CONFIG" || echo "(defaults)"
-read -r -p "Install to $TARGET? [y/N] " answer
-[ "$answer" = "y" ] || exit 1
-
+# Stage root-owned copies first, then review THOSE: what you read is what gets
+# installed, even if something edits the repository while you are reading.
 sudo install -d -o root -g wheel -m 755 "$TARGET"
-sudo install -o root -g wheel -m 755 "$REPO_ROOT/scripts/sync-voice-memos.sh" "$TARGET/sync-voice-memos.sh"
-sudo install -o root -g wheel -m 644 "$CONFIG" "$TARGET/config.env"
+sudo install -o root -g wheel -m 644 "$REPO_ROOT/scripts/sync-voice-memos.sh" "$TARGET/sync-voice-memos.sh.new"
+sudo install -o root -g wheel -m 644 "$CONFIG" "$TARGET/config.env.new"
+
+echo "Review the script and settings about to get Full Disk Access (q to leave the viewer)."
+read -r -p "Press Return to view. " _
+cat "$TARGET/config.env.new" "$TARGET/sync-voice-memos.sh.new" | LESSSECURE=1 less
+
+read -r -p "Install exactly what you just read? [y/N] " answer
+if [ "$answer" != "y" ]; then
+    sudo rm -f "$TARGET/sync-voice-memos.sh.new" "$TARGET/config.env.new"
+    exit 1
+fi
+sudo mv -f "$TARGET/config.env.new" "$TARGET/config.env"
+sudo mv -f "$TARGET/sync-voice-memos.sh.new" "$TARGET/sync-voice-memos.sh"
+sudo chmod 755 "$TARGET/sync-voice-memos.sh"
 
 echo "Installed. Now follow scripts/setup-permissions.md."

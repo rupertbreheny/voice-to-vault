@@ -59,18 +59,67 @@ case "$DEST_DIR" in
     *) echo "Error: AUDIO_INGESTION_DIR must be an absolute path: $DEST_DIR" >&2; exit 1 ;;
 esac
 
-# Ensure directories exist
-mkdir -p "$DEST_DIR/processed"
-mkdir -p "$(dirname "$LOG_FILE")"
+# SECURITY: this script may run with Full Disk Access, while the folders it
+# writes to can be changed by any process running as you. A link planted there
+# must never redirect a write. So every write goes through the Perl below (Perl
+# ships with macOS), never through cp, ">" or ">>", and no temporary file with a
+# guessable or reusable name is opened by the shell.
+
+# Append one line to the log, unless the log is a symlink or hard link.
+append_log() {
+    /usr/bin/perl -MFcntl -e '
+        sysopen(my $f, $ARGV[0], O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_NONBLOCK, 0600) or exit 0;
+        my @s = stat $f;
+        exit 0 unless -f _ && $s[3] == 1;
+        print {$f} "$ARGV[1]\n";
+    ' "$LOG_FILE" "$1" || true
+}
+
+# copy_new SOURCE FINAL
+# Copies into a brand-new temporary file (O_EXCL: fails if anything, including a
+# link, is already there), then renames it into place. rename never follows a
+# link. Contents only, so no extended attributes are carried over.
+# Exit: 0 copied, 3 destination exists, 4 source changed during copy, else error.
+copy_new() {
+    /usr/bin/perl -MFcntl -e '
+        my ($src, $dst) = @ARGV;
+        exit 3 if -e $dst || -l $dst;
+        sysopen(my $in, $src, O_RDONLY|O_NOFOLLOW) or die "open source: $!\n";
+        my $size = -s $in;
+        (my $dir = $dst) =~ s{/[^/]*$}{};
+        my $tmp = sprintf "%s/.v2v-partial.%d.%06d", $dir, $$, int rand 1e6;
+        sysopen(my $out, $tmp, O_WRONLY|O_CREAT|O_EXCL, 0600) or die "create: $!\n";
+        my ($buf, $total, $n) = ("", 0);
+        while ($n = sysread($in, $buf, 1 << 20)) {
+            my $off = 0;
+            while ($off < $n) {
+                my $w = syswrite($out, $buf, $n - $off, $off);
+                unless (defined $w) { unlink $tmp; die "write: $!\n" }
+                $off += $w;
+            }
+            $total += $n;
+        }
+        unless (defined $n && close $out) { unlink $tmp; die "copy failed: $!\n" }
+        if ($total != $size || -s $in != $size) { unlink $tmp; exit 4 }
+        if (-e $dst || -l $dst) { unlink $tmp; exit 3 }
+        unless (rename $tmp, $dst) { unlink $tmp; die "rename: $!\n" }
+    ' "$1" "$2"
+}
 
 log() {
     local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
     echo "$msg"
-    # Never append through a symlink: this script may hold Full Disk Access.
-    if [ ! -L "$LOG_FILE" ]; then echo "$msg" >> "$LOG_FILE"; fi
+    append_log "$msg"
 }
 
+mkdir -p "$(dirname "$LOG_FILE")"
 log "Sync triggered"
+
+if [ -L "$DEST_DIR" ]; then
+    log "Error: intake folder is a link, refusing to write through it: $DEST_DIR"
+    exit 1
+fi
+mkdir -p "$DEST_DIR"
 
 if [ ! -d "$SOURCE_DIR" ]; then
     log "Error: Voice Memos source directory not found or inaccessible: $SOURCE_DIR"
@@ -79,28 +128,15 @@ if [ ! -d "$SOURCE_DIR" ]; then
     exit 1
 fi
 
-# macOS `cp -X` omits extended attributes (quarantine flags, restrictive MACLs)
-# that can otherwise follow a recording out of the Voice Memos container and
-# block other processes from reading it. GNU cp has no -X, so probe for support
-# rather than assuming a BSD userland.
-CP_XATTR_FLAG=""
-xattr_probe="$DEST_DIR/.cp-xattr-probe"
-if cp -X /dev/null "$xattr_probe" 2>/dev/null; then
-    CP_XATTR_FLAG="-X"
-fi
-rm -f "$xattr_probe"
+# Every filename already in the intake tree (including processed/ and errors/),
+# held in memory rather than in a temporary file.
+existing_index="$(find "$DEST_DIR" -type f ! -name '.*' -print 2>/dev/null | sed 's|.*/||')"
 
-# Index every recording already in the intake tree (including processed/ and
-# errors/) by filename WITHOUT its extension, so that a .qta already converted
-# to .m4a is not copied again.
-#
-# Matching is done on exact whole lines with `grep -Fxiq`, not with `find -name`:
-# a filename containing glob characters would otherwise be treated as a pattern.
-existing_index="$(mktemp "${TMPDIR:-/tmp}/v2v-index.XXXXXX")"
-partial=""
-trap 'rm -f "$existing_index" ${partial:+"$partial"}' EXIT
-find "$DEST_DIR" -type f ! -name '.*' -print 2>/dev/null \
-    | sed -e 's|.*/||' -e 's|\.[^.]*$||' > "$existing_index"
+# Exact, case-insensitive, whole-line match. Not `grep -q`: with pipefail an
+# early exit would read as "not found".
+indexed() {
+    printf '%s\n' "$existing_index" | grep -Fxi -e "$1" >/dev/null
+}
 
 copied_count=0
 duplicate_count=0
@@ -148,8 +184,14 @@ for raw_ext in "${SYNC_EXT_ARRAY[@]}"; do
                 continue ;;
         esac
 
-        stem="${filename%.*}"
-        if grep -Fxiq -e "$stem" "$existing_index"; then
+        # Skip if this name is already here, or if it is a .qta that intake has
+        # already converted to .m4a.
+        is_dup=0
+        if indexed "$filename"; then is_dup=1; fi
+        case "$filename" in
+            *.[qQ][tT][aA]) if indexed "${filename%.*}.m4a"; then is_dup=1; fi ;;
+        esac
+        if [ "$is_dup" -eq 1 ]; then
             duplicate_count=$((duplicate_count + 1))
             continue
         fi
@@ -176,20 +218,25 @@ for raw_ext in "${SYNC_EXT_ARRAY[@]}"; do
             continue
         fi
 
-        # Copy to a hidden temporary name, then rename, so an interrupted copy
-        # is never mistaken for a finished one. mv -n never overwrites.
-        partial="$(mktemp "$DEST_DIR/.v2v-partial.XXXXXX")"
-        # shellcheck disable=SC2086 # CP_XATTR_FLAG is a single literal flag or empty
-        cp $CP_XATTR_FLAG "$file" "$partial"
-        mv -n "$partial" "$DEST_DIR/$filename"
-        if [ -e "$partial" ]; then
-            rm -f "$partial"
-            log "Not copied, destination already exists: $filename"
+        # An old timestamp does not prove a download finished. Where afinfo
+        # exists (macOS), require the audio to be readable.
+        if [ -x /usr/bin/afinfo ] && ! /usr/bin/afinfo "$file" >/dev/null 2>&1; then
+            log "Unreadable or incomplete audio, will retry next run: $filename"
+            busy_count=$((busy_count + 1))
             continue
         fi
-        partial=""
-        log "Copied: $filename"
-        echo "$stem" >> "$existing_index"
+
+        status=0
+        copy_new "$file" "$DEST_DIR/$filename" || status=$?
+        case "$status" in
+            0) log "Copied: $filename" ;;
+            3) log "Not copied, destination already exists: $filename"; continue ;;
+            4) log "Changed while copying, will retry next run: $filename"
+               busy_count=$((busy_count + 1)); continue ;;
+            *) log "Error: copy failed: $filename"; continue ;;
+        esac
+        existing_index="$existing_index
+$filename"
         # Deliberately not ((copied_count++)): post-increment returns the old
         # value, so the first increment exits non-zero and aborts the whole run
         # under `set -e` on bash 4+ (Homebrew bash, most Linux distros).
