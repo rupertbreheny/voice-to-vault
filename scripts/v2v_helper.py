@@ -747,17 +747,35 @@ def cmd_convert_qta(args: argparse.Namespace) -> Dict[str, Any]:
     base, ext = os.path.splitext(os.path.basename(src_real))
     if ext.lower() != ".qta":
         raise V2VError(f"Expected .qta file, got {ext!r}")
-    dst_m4a = os.path.join(intake_real, f"{base}.m4a")
-    if os.path.lexists(dst_m4a):
+    dst_m4a_name = f"{base}.m4a"
+    dst_m4a = os.path.join(intake_real, dst_m4a_name)
+    dst_m4a_lower = dst_m4a_name.lower()
+
+    existing_matches: List[str] = []
+    for entry in os.listdir(intake_real):
+        if entry.lower() == dst_m4a_lower:
+            existing_matches.append(os.path.join(intake_real, entry))
+    processed_real = ensure_safe_root_dir(
+        cfg["AUDIO_PROCESSED_DIR"], "AUDIO_PROCESSED_DIR", must_exist=False
+    )
+    if os.path.isdir(processed_real):
+        for entry in os.listdir(processed_real):
+            if entry.lower() == dst_m4a_lower:
+                existing_matches.append(os.path.join(processed_real, entry))
+
+    if existing_matches:
         errors_dir = safe_mkdir_under(intake_real, "errors")
         moved = _atomic_move_no_clobber(src_real, errors_dir, os.path.basename(src_real))
-        raise V2VError(f"Target .m4a already exists; moved .qta to {moved}")
+        raise V2VError(
+            f"Target .m4a already exists ({', '.join(existing_matches)}); moved .qta to {moved}"
+        )
     if not os.path.isfile(AFCONVERT_BIN):
         raise V2VError(f"afconvert not found at {AFCONVERT_BIN}")
 
     fd, tmp_m4a = tempfile.mkstemp(prefix=".v2v-qta-", suffix=".m4a", dir=intake_real)
     os.close(fd)
     try:
+        src_duration = probe_duration_seconds(src_real)
         # Note: afconvert rejects `--`; canonicalized absolute paths prevent option parsing.
         proc = subprocess.run(
             [AFCONVERT_BIN, "-f", "m4af", "-d", "aac", src_real, tmp_m4a],
@@ -769,6 +787,11 @@ def cmd_convert_qta(args: argparse.Namespace) -> Dict[str, Any]:
         ok = proc.returncode == 0 and os.path.isfile(tmp_m4a) and os.lstat(tmp_m4a).st_size > 0
         if not ok:
             raise V2VError(f"afconvert failed (exit {proc.returncode}): {proc.stderr.strip()}")
+        out_duration = probe_duration_seconds(tmp_m4a)
+        if abs(out_duration - src_duration) > 1.0:
+            raise V2VError(
+                f"Converted .m4a duration ({out_duration:.2f}s) differs from .qta ({src_duration:.2f}s) by > 1s"
+            )
         try:
             os.link(tmp_m4a, dst_m4a)
         except OSError as exc:
@@ -785,7 +808,12 @@ def cmd_convert_qta(args: argparse.Namespace) -> Dict[str, Any]:
 
     # Verified replacement is now in place; remove intermediate .qta.
     os.unlink(src_real)
-    return {"source_qta": src_real, "converted_m4a": dst_m4a}
+    return {
+        "source_qta": src_real,
+        "converted_m4a": dst_m4a,
+        "source_duration_seconds": src_duration,
+        "converted_duration_seconds": out_duration,
+    }
 
 
 def cmd_probe_audio(args: argparse.Namespace) -> Dict[str, Any]:

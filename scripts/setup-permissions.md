@@ -12,59 +12,51 @@ To allow automated tools and background agents to sync your recordings without g
 
 ### Security Boundary: Never Point FDA at a Git Repo
 
-Do **not** configure your Full Disk Access (FDA) Automator app to execute `scripts/sync-voice-memos.sh` directly inside your cloned repository or inside any agent-writable workspace. Any process that can edit that script gains Full Disk Access (Mail, Messages, Safari history, Photos, and all other protected app containers).
+Do **not** configure your Full Disk Access (FDA) Automator app to execute `scripts/sync-voice-memos.sh` directly inside your cloned repository or inside any agent-writable workspace. Any process running as you (including an AI agent or a `git pull`) could edit that script and inherit Full Disk Access (Mail, Messages, Safari history, Photos, and all other protected app containers).
 
-Instead, install a standalone copy of the script — plus a minimal static `config.env` containing **only** the four sync keys — into a locked-down directory outside your repo and workspaces.
+Instead, install a **root-owned** standalone copy of the script — plus a minimal static `config.env` containing **only** the four sync keys — into `/Library/Application Support/voice-to-vault/`.
 
 `sync-voice-memos.sh` is self-contained:
 - It never calls helper scripts from this repository.
 - It never runs `source` or `eval` on `config.env`.
-- It reads `config.env` from **its own directory** using a strict `KEY=VALUE` parser that accepts only `VOICE_MEMOS_DIR`, `AUDIO_INGESTION_DIR`, `LOG_FILE`, and `SYNC_EXTENSIONS`, rejects symlinks and group/world-writable files, and expands only leading `~` and `$HOME` / `${HOME}`.
+- It reads `config.env` using a strict `KEY=VALUE` parser that accepts only `VOICE_MEMOS_DIR`, `AUDIO_INGESTION_DIR`, `LOG_FILE`, and `SYNC_EXTENSIONS`, rejects symlinks and group/world-writable files, and expands only leading `~` and `$HOME` / `${HOME}`.
+- It uses a fixed `PATH` and writes logs/audio via `O_NOFOLLOW` / `O_EXCL` + atomic `rename` so planted links cannot redirect writes.
 
 ---
 
-### Step 1: Install the Isolated Sync Copy
+### Step 1: Install a Locked Copy of the Script
+
+Run this yourself, in your own terminal, from a **fresh clone** that no agent has worked in (`install.sh` itself is only as trustworthy as the folder it sits in):
 
 ```bash
-FDA_DIR="$HOME/Library/Application Support/voice-to-vault/sync"
-mkdir -p -- "$FDA_DIR"
-chmod 700 "$FDA_DIR"
-
-cp -- "$PWD/scripts/sync-voice-memos.sh" "$FDA_DIR/sync-voice-memos.sh"
-chmod 700 "$FDA_DIR/sync-voice-memos.sh"
-
-# Create a minimal sync-only config beside the copied script (optional if defaults fit).
-cat > "$FDA_DIR/config.env" <<'EOF'
-VOICE_MEMOS_DIR="$HOME/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings"
-AUDIO_INGESTION_DIR="$HOME/Documents/Audio/transcription"
-LOG_FILE="$HOME/Library/Logs/voice-memo-sync.log"
-SYNC_EXTENSIONS="m4a,qta"
-EOF
-chmod 600 "$FDA_DIR/config.env"
+./scripts/install.sh
 ```
 
-When you update this repository, review the diff of `scripts/sync-voice-memos.sh` and re-copy it manually to `"$FDA_DIR"` so repo changes never silently alter FDA-privileged code.
-
-> **Optional extra hardening:** after verifying your config, run `chmod 500 "$FDA_DIR/sync-voice-memos.sh"` and `chmod 400 "$FDA_DIR/config.env"` (and avoid putting `$FDA_DIR` in any agent's workspace allowlist).
+It asks for your password, stages root-owned copies in `/Library/Application Support/voice-to-vault/`, shows you the exact script and settings to review, and installs them only after you confirm. Run it again whenever you change `scripts/sync-voice-memos.sh` or `config.env`.
 
 ---
 
-### Step 2: Create an Automator Application
+### Step 2: Create and Lock the Automator Application
 
 1. Open **Automator.app** on your Mac (`Cmd + Space`, type `Automator`, press Enter).
 2. Choose **New Document** → select **Application** → click **Choose**.
-3. In the search bar on the top-left, search for **Run Shell Script**.
-4. Drag **Run Shell Script** into the workflow canvas.
-5. Configure the action:
-   - **Shell**: `/bin/bash`
+3. Search for **Run Shell Script** and drag it into the workflow canvas.
+4. Configure the action:
+   - **Shell**: `/bin/sh`
    - **Pass input**: `to stdin`
-   - Replace the placeholder with the **isolated copy** path (not the repo path):
-     ```bash
-     /bin/bash "$HOME/Library/Application Support/voice-to-vault/sync/sync-voice-memos.sh"
+   - Paste exactly:
+     ```sh
+     exec /usr/bin/env -i HOME="$(eval echo "~$(/usr/bin/id -un)")" /bin/bash -p "/Library/Application Support/voice-to-vault/sync-voice-memos.sh"
      ```
-6. Save the application (`Cmd + S`):
-   - Name: `sync-voice-memos.app`
-   - Location: e.g. `~/Applications/sync-voice-memos.app` (outside agent-writable workspaces).
+   `env -i` and `bash -p` stop a caller's environment variables from redirecting or injecting code into the script, and your home folder is looked up from the system rather than taken from `$HOME`.
+5. Save the application (`Cmd + S`) as `sync-voice-memos.app` in `/Applications`.
+6. Lock the app itself so its command cannot be rewritten by user-owned processes:
+   ```bash
+   sudo chown -R root:wheel /Applications/sync-voice-memos.app
+   sudo chmod -R go-w /Applications/sync-voice-memos.app
+   ```
+
+**Upgrading from an earlier guide:** remove your old app from Full Disk Access and delete it before doing this.
 
 ---
 
@@ -81,7 +73,7 @@ When you update this repository, review the diff of `scripts/sync-voice-memos.sh
 Invoke the wrapper using its **explicit absolute path** (avoid bare `open -a "sync-voice-memos.app"` name lookups):
 
 ```bash
-open -a "$HOME/Applications/sync-voice-memos.app" -W
+open -a "/Applications/sync-voice-memos.app" -W
 ```
 
 The `-W` flag waits until the sync completes before returning.
@@ -90,9 +82,9 @@ The `-W` flag waits until the sync completes before returning.
 
 ### Alternative: Grant Full Disk Access Directly to Terminal
 
-> **Read before choosing this.**
-> Full Disk Access on a terminal applies to *everything that terminal ever runs*: every script, every package-manager install hook, and every AI agent driven from that shell. It covers Mail, Messages, Safari history, Photos, and every other app container on the machine.
-> The isolated Automator wrapper above limits that grant to a standalone copy of `sync-voice-memos.sh` outside your repo and workspaces. **Prefer the isolated wrapper.**
+> ⚠️ **This is a much larger grant than it sounds — read before choosing it.**
+> Full Disk Access on a terminal applies to *everything that terminal ever runs*: every script, every package-manager install hook, and every AI agent you drive from that shell. It is not scoped to Voice Memos. It also covers Mail, Messages, Safari history, Photos, and every other app container on the machine.
+> The Automator wrapper in Steps 1–3 exists precisely to avoid this. It limits the access to one root-owned script that copies audio files only. **Prefer the wrapper.**
 
 If you accept that trade-off and run strictly by hand:
 1. Go to **System Settings** → **Privacy & Security** → **Full Disk Access**.
