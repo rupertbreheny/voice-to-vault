@@ -1,84 +1,76 @@
 # File Handling & Intake Protocol
 
-How audio files are discovered, dated, named, and safely preserved after transcription.
+How audio files are discovered, validated, dated, named, and safely preserved after transcription.
+
+All filesystem operations in this protocol are enforced deterministically by `scripts/v2v_helper.py` (Python 3.9+ stdlib only) rather than relying solely on agent prose.
 
 ## 1. The Intake Directory
 The default intake directory is configured via `AUDIO_INGESTION_DIR` in `config.env` (e.g. `~/Documents/Audio/transcription`).
 
-- **Scan the root of the intake folder only.** Do not recurse into subdirectories — the `processed/` subfolder holds recordings that have already been processed.
+- **Scan the root of the intake folder only.** Do not recurse into subdirectories — the `processed/` and `errors/` subfolders are skipped automatically by `python3 scripts/v2v_helper.py scan`.
+- **Symlink rejection & containment:** `AUDIO_INGESTION_DIR`, `AUDIO_PROCESSED_DIR`, `VAULT_DIR`, and every processed file/note must not be symlinks and must resolve strictly within their configured root via `realpath`. Symlinks found in the intake directory are skipped and reported.
 - **Accepted formats:** `.m4a`, `.mp3`, `.wav`, `.aac`, and `.qta`.
 - **Recordings arrive from two routes, and are treated identically:**
-  1. The Voice Memos sync script, which copies `.m4a` and `.qta` out of the Apple container (`SYNC_EXTENSIONS` in `config.env`).
-  2. The user dropping files in directly from any other source — another phone, a field recorder, a meeting export, a messaging app voice note. There is no Voice Memos or macOS dependency on this route.
-  Never assume a file came from Voice Memos. Filenames from other sources will not follow Apple's convention — see date derivation below.
-- **QuickTime Audio (.qta) conversion:** Voice Memos writes `.qta` for some recording formats (commonly stereo / spatial capture). If any are encountered:
-  1. Convert to `.m4a`: `afconvert -f m4af -d aac "$file" "${file%.*}.m4a"`
-  2. **Verify** the generated `.m4a` exists and is non-empty.
-  3. **Only then** delete the `.qta`, so a single recording is never queued twice.
-  4. If conversion fails, or produces a missing or zero-byte file, **keep the `.qta`**, move it to `errors/`, and report it. Never delete an unconverted source.
+  1. The Voice Memos sync script (run as an isolated copy outside the repo — see `scripts/setup-permissions.md`), which copies configured extensions (`SYNC_EXTENSIONS` in `config.env`, strictly validated against `^[a-z0-9]{1,10}$`).
+  2. The user dropping files in directly from any other source. Never assume a file came from Voice Memos.
+- **QuickTime Audio (.qta) conversion:** Run:
+  ```bash
+  python3 scripts/v2v_helper.py convert-qta --file "$abs_qta_path"
+  ```
+  The helper:
+  1. Verifies the file is a regular non-symlink directly inside `AUDIO_INGESTION_DIR` and refuses to overwrite an existing `.m4a` (if one exists, moves the `.qta` to `errors/` and reports it).
+  2. Invokes `/usr/bin/afconvert -f m4af -d aac <abs_src> <abs_tmp>` (note: `afconvert` rejects `--`; canonicalized absolute paths starting with `/` prevent option injection).
+  3. **Verifies** the temp `.m4a` exists and is non-empty, links it atomically without clobbering, and **only then** unlinks the intermediate `.qta`.
+  4. On any failure or zero-byte output, removes only the temp file, **keeps the `.qta`**, moves it safely to `errors/`, and reports it.
 
-  **Why this deletion is deliberate.** The verified `.m4a` is a complete replacement for the same recording, so keeping both would double-queue it. This is the one and only deletion in the pipeline, it is conditional on a verified conversion, and it applies solely to an intermediate file this pipeline itself created a replacement for. It does not contradict the never-delete rule in section 5, which governs recorded audio.
-
-  **Know the trade-off:** `afconvert` re-encodes. If the source carried more than the resulting channels — a spatial or multichannel capture — that information is not recoverable afterwards. For speech transcription this is irrelevant. If you are archiving recordings for their audio quality rather than their words, set `SYNC_EXTENSIONS="m4a"` so `.qta` files are never pulled in, and handle them yourself.
+  **Know the trade-off:** `afconvert` re-encodes. If the source carried multichannel or spatial capture you want to preserve, set `SYNC_EXTENSIONS="m4a"` and handle `.qta` files yourself.
 
 ## 2. Recording Date Derivation: Filename vs. Filesystem
-**Critical rule:** Always derive the recording date from the filename, never from filesystem modification time (`mtime`).
+**Critical rule:** Always derive the recording date from the filename, never from filesystem modification time (`mtime`). Use `python3 scripts/v2v_helper.py probe-audio --file "$abs_audio_path"` to apply these rules deterministically.
 
 Apple Voice Memos and batch-copied files share the naming convention:
 ```
 YYYYMMDD HHMMSS-HASH.m4a
 ```
-For example: `20260918 113006-F8CBAE81.m4a`
-
-* **Why mtime is unreliable**: When files are synced, downloaded, or copied in bulk, macOS stamps them with the copy date, not the recording date. 
-* **The parsing rule**: Extract the leading 8 digits (`YYYYMMDD` → `YYYY-MM-DD`). Use this for sorting, the frontmatter `date:` property, and the date prefix in the note title.
-* If a custom user file does not match this timestamp format, parse any standard ISO date present in the name (e.g. `2026-09-18`, `2026_09_18`), or fall back to the file creation date. **Always report the fallback in the run summary**, naming the file and the date used, so the user can correct a wrong date rather than discovering it months later.
+* **Why mtime is unreliable**: Copying or downloading files stamps them with the copy date, not the recording date.
+* **The parsing rule**: Extract the leading 8 digits (`YYYYMMDD` → `YYYY-MM-DD`) and validate it as a real calendar date. If a custom file does not match, look for an ISO date (`YYYY-MM-DD` / `YYYY_MM_DD`) in the name, or fall back to the file creation date (and report the fallback).
 
 ### Future-date guard (mandatory)
 
-**A recording cannot have been made in the future. Never write a note dated later than today.** This rule is absolute and applies to the frontmatter `date:`, the `# [[date]]` heading, and the date prefix in the filename.
+**A recording cannot have been made in the future. Never write a note dated later than today.** Both `probe-audio` and `write-note` enforce this rule.
 
-After parsing a candidate date, compare it to today:
-
-```bash
-today="$(date '+%Y%m%d')"
-[ "$candidate" -gt "$today" ] && echo "invalid — apply correction below"
-```
-
-**If the candidate is in the future, correct it in this order:**
-
-1. **Week-year rollover (the common case).** If the candidate falls on **25–31 December** and subtracting exactly one year yields a date on or before today, use the corrected date and set `date_source: corrected-week-year`.
-
-   *Why this specific window:* the bug comes from a date formatter using `YYYY` (ISO **week**-year) where it meant `yyyy` (calendar year). In the final days of December those differ, because the week containing 1 January belongs to the new year. With Sunday-start weeks, 28 December 2025 was the first day of the week containing 1 January 2026, so recordings from 28–31 December 2025 were stamped `2026`. The 27th, a Saturday, was stamped correctly. A whole batch therefore lands exactly one year ahead, always at the end of December.
-
-2. **Otherwise, do not guess a plausible-looking date.** Use the file creation date if it is on or before today; if it is not, use today's date. Set `date_source: file-creation` or `date_source: run-date` accordingly.
-
-3. **Always report every correction in the run summary**, naming the file, the rejected date, the substituted date, and the reason. A silently corrected date is barely better than a silently wrong one.
-
-Transcribe the recording either way. A bad filename is never a reason to lose the audio's contents.
+If the candidate date is later than today:
+1. **Week-year rollover (25–31 December):** If subtracting one year yields a date on or before today, use it and set `date_source: corrected-week-year`.
+2. **Otherwise:** Use the file creation date if on or before today (`date_source: file-creation`), else today's date (`date_source: run-date`).
+3. **Always report every correction** in the run summary: file, rejected date, substituted date, and reason.
 
 ## 3. Batch Selection
-1. List all supported audio files in the intake root.
-2. Sort by the parsed date/time key to identify the most recent files up to the configured limit (`BATCH_LIMIT`, default 20).
-3. Process the chosen batch chronologically (**oldest to newest**). This ensures that related thoughts dictated across multiple clips are transcribed in logical sequence.
+1. `v2v_helper.py scan` lists all accepted non-symlink regular files in the intake root.
+2. It sorts by parsed date and filename, selecting up to `BATCH_LIMIT` (default 20, bounds 1–500) most recent files, ordered **oldest to newest**.
 
 ## 4. Note Filename Convention
-- **When a recognized trigger word is dictated** (e.g. `idea`, `dream`, `todo`, `meeting`, `journal`, `note`):
+- **Routed (recognized trigger word):**
   ```
-  {YYYY-MM-DD} - {mm-ss} - {trigger word} - {concise summary in 5 words or less}.md
+  {YYYY-MM-DD} - {mm-ss} - {trigger word} - {sanitized summary}.md
   ```
-- **When no trigger word was dictated**:
+- **Fallback (no trigger word):**
   ```
-  {YYYY-MM-DD} - {mm-ss} - {concise summary in 5 words or less}.md
+  {YYYY-MM-DD} - {mm-ss} - {sanitized summary}.md
   ```
-- `{mm-ss}`: Audio duration zero-padded (e.g., `01-45`, `00-32`), read via `afinfo`.
-- **Collision avoidance**: If a note with the exact name already exists in the destination folder, append ` - 2.md`, ` - 3.md`. Never overwrite an existing note.
+- `{mm-ss}`: Audio duration zero-padded, measured by `afinfo` inside `v2v_helper.py probe-audio`.
+- **Strict allowlist:** `v2v_helper.py write-note` strips anything outside `[A-Za-z0-9 _-]`, collapses whitespace, blocks path separators / `..` / leading `.` or `-`, and caps length (summary max 60 chars, full stem max 120 chars).
+- **Atomic collision avoidance:** `write-note` creates files with `O_CREAT | O_EXCL` (`0600`), trying ` - 2.md`, ` - 3.md`, etc. on collision. Parallel workers can never overwrite an existing note or each other's output.
 
 ## 5. Moving Processed Audio (Safe Backup Outside Vault)
-Once a note has been successfully written and verified on disk:
-- Move the source audio file to `AUDIO_PROCESSED_DIR` (e.g. `transcription/processed/`).
-- **Never delete source audio automatically.** The single exception is an intermediate `.qta` whose conversion to `.m4a` has been verified (section 1) — that is a duplicate this pipeline created a replacement for, not a recording being lost.
-- **Why audio is stored outside the vault**:
-  Audio files are large binaries. Storing hundreds of voice memos inside an Obsidian vault quickly consumes Obsidian Sync storage limits (or cloud drive bandwidth) and bloats mobile sync times. Moving them to an external local directory preserves high-fidelity audio while keeping the vault nimble.
-- **Embedded playback via absolute path**: The note embeds an HTML5 `<audio controls src="file:///absolute/path/to/processed/filename.m4a"></audio>` tag so the memo can be played directly inside Obsidian without storing the binary in the vault.
-- **Voice Memos deletion is intentionally manual**: The sync script only *copies* recordings from Apple Voice Memos. Deleting recordings from the Voice Memos app is left to the user to guarantee zero accidental data loss.
+Once the orchestrator confirms a note was created:
+```bash
+python3 scripts/v2v_helper.py archive-audio --file "$abs_audio_path" --dest processed
+```
+For failed files:
+```bash
+python3 scripts/v2v_helper.py archive-audio --file "$abs_audio_path" --dest errors
+```
+- **Never delete source audio automatically.** The single exception is an intermediate `.qta` whose converted `.m4a` replacement has been verified non-empty (section 1).
+- **No-clobber moves:** `archive-audio` verifies symlinks and `realpath` containment and moves atomically (appending ` - 2`, ` - 3` before extension if a destination file already exists; cross-filesystem fallback copies to a temp file and verifies byte size before unlinking source).
+- **Optional embedded playback:** Controlled by `EMBED_AUDIO_PLAYER=true|false` in `config.env`. When `true`, `write-note` embeds a percent-encoded, HTML-attribute-escaped `file://` URI pointing into `AUDIO_PROCESSED_DIR`. When `false`, the `<audio>` line is omitted cleanly.
+- **Voice Memos deletion is intentionally manual**: The sync script only *copies* recordings from Apple Voice Memos.

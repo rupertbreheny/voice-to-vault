@@ -39,19 +39,20 @@ When enabled, recordings prefixed with `"Dream"` automatically append their tran
 ### In-Note Audio Playback (Without Vault Bloat)
 * **Audio Outside Vault**: Processed audio files are safely moved to an external backup directory (`transcription/processed/`).
 * **Zero Obsidian Sync Quota Used**: Your vault stays lightweight and fast.
-* **Native Inline Player**: Each generated note embeds an HTML5 audio player pointing to the local absolute path:
+* **Native Inline Player (optional)**: Controlled by `EMBED_AUDIO_PLAYER=true|false` in `config.env` (default `true`). When enabled, each note embeds a percent-encoded, HTML-attribute-escaped HTML5 audio player pointing to the local absolute path:
   ```html
-  <audio controls src="file:///Users/username/Documents/Audio/transcription/processed/20260918 113006.m4a"></audio>
+  <audio controls src="file:///Users/username/Documents/Audio/transcription/processed/20260918%20113006.m4a"></audio>
   ```
   Click play directly inside Obsidian to hear the original recording whenever you want.
 
-  > **Heads up:** that path is absolute, so it contains your macOS username. Harmless inside a private vault, but it travels with the note if you ever publish, share, or export it (Obsidian Publish, a public repo, a screenshot). Strip the `<audio>` line before publishing, or point `AUDIO_PROCESSED_DIR` somewhere outside your home directory.
+  > **Heads up:** that path is absolute, so it contains your macOS username. Harmless inside a private vault, but it travels with the note if published, shared, or exported. Set `EMBED_AUDIO_PLAYER=false` in `config.env` to omit the `<audio>` line completely.
 
 ### Safety by Design
 * **Manual Voice Memos Cleanup**: The sync process only *copies* recordings from Apple Voice Memos. Deletion from the Voice Memos app remains intentionally manual so you never lose an original recording to an unexpected automation glitch.
 * **Archival, Never Deletion**: The intake process moves audio to a backup folder once the markdown note is confirmed on disk. Audio is never automatically deleted.
 * **One Deliberate Exception**: A `.qta` is removed *after* it has been converted to `.m4a` and that `.m4a` has been verified non-empty, so a single recording is never queued twice. If the conversion fails, the `.qta` is kept and moved to `errors/`. Note that `afconvert` re-encodes, so a multichannel source is not preserved — set `SYNC_EXTENSIONS="m4a"` if you would rather handle those yourself.
 * **No Note Is Ever Dated in the Future**: See [Future-Date Guard](#future-date-guard).
+* **Security & Isolation**: `config.env` is parsed strictly as `KEY=VALUE` (never `source`d or `eval`ed). Deterministic validation — filename allowlists, symlink rejection, `realpath` containment, YAML serialization (`tags` allowlisting), Markdown/Obsidian sanitization, URI encoding, atomic `O_CREAT|O_EXCL` note creation, and sequential `dream` daily-note appends — lives in `scripts/v2v_helper.py` (Python 3.9+ stdlib). Workers run create-only and treat transcripts as untrusted data.
 
 ### Future-Date Guard
 
@@ -206,9 +207,9 @@ flowchart TD
     NoteC --> Backup
 ```
 
-1. **Orchestrator**: Scans the intake directory, parses dates from filenames, measures durations, and batches up to 20 recordings.
-2. **Parallel Workers**: Workers run concurrently. Each worker listens to its assigned audio file natively, formats the note, routes by keyword, and confirms file creation on disk.
-3. **Archivist**: Moves verified audio files to external storage and produces a summary report.
+1. **Orchestrator**: Scans the intake directory via `scripts/v2v_helper.py`, converts `.qta` safely, parses dates, measures durations, and batches up to 20 recordings.
+2. **Parallel Workers (create-only)**: Workers run concurrently, treat audio as untrusted data, listen to their assigned audio file natively, and create one new note via `scripts/v2v_helper.py write-note`.
+3. **Orchestrator (sequential close-out)**: Appends any `dream` transcripts sequentially via `append-dream` (no parallel write races), moves verified audio files via `archive-audio`, and prints the summary report.
 
 ---
 
@@ -232,6 +233,7 @@ AUDIO_PROCESSED_DIR="$AUDIO_INGESTION_DIR/processed"
 SYNC_EXTENSIONS="m4a,qta"
 TRIGGER_WORDS="idea,dream,todo,meeting,journal,note"
 SYNC_DREAM_TO_DAILY=false
+EMBED_AUDIO_PLAYER=true
 ```
 
 ### 2. Install the Skill
@@ -319,8 +321,9 @@ skills/voice-to-vault/        Canonical skill: SKILL.md + references/
   references/noteFormat.md    Frontmatter schema and transcription principles
 .agents/skills/               Symlink into skills/ for Google Antigravity
 .claude/skills/               Symlink into skills/ for Claude Code
-scripts/sync-voice-memos.sh   Copies new recordings out of the Voice Memos container
-scripts/setup-permissions.md  macOS TCC / Automator wrapper guide
+scripts/sync-voice-memos.sh   Self-contained sync script (copy outside repo for FDA)
+scripts/v2v_helper.py         Deterministic Python 3 stdlib security & file helper
+scripts/setup-permissions.md  Isolated macOS TCC / Automator wrapper guide
 templates/transcription_.md   The note skeleton workers fill in
 bases/transcription.base      Obsidian Base filtering on type: transcription
 bases/transcription.md        A note that embeds the Base
